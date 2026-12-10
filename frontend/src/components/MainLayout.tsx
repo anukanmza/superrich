@@ -3,10 +3,12 @@
 import { useState, useEffect } from 'react';
 import { usePathname } from 'next/navigation';
 import Navigation from './Navigation';
+import { fetchTopbarSummary, DATA_CHANGED_EVENT } from '../lib/api';
 
 export default function MainLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
-  const [isLoading, setIsLoading] = useState(true);
+  const isMemberRoute = pathname.startsWith('/member');
+  const [isLoading, setIsLoading] = useState(!isMemberRoute);
   const [masterPin, setMasterPin] = useState('');
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [inputPin, setInputPin] = useState('');
@@ -18,11 +20,18 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
   const [totalKeep, setTotalKeep] = useState(0);
 
   useEffect(() => {
-    import('../lib/api').then(({ getSettings, fetchBills }) => {
-      const loadData = () => {
-        Promise.all([getSettings(), fetchBills()]).then(([settings, billsData]) => {
-          if (settings.master_pin && settings.master_pin.trim() !== '') {
-            setMasterPin(settings.master_pin);
+    if (isMemberRoute) {
+      setIsLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    const loadData = () => {
+      fetchTopbarSummary()
+        .then((summary) => {
+          if (cancelled) return;
+          if (summary.master_pin && summary.master_pin.trim() !== '') {
+            setMasterPin(summary.master_pin);
             const savedAuth = sessionStorage.getItem('master_auth');
             if (savedAuth === 'true') {
               setIsAuthenticated(true);
@@ -31,35 +40,39 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
             setIsAuthenticated(true);
           }
 
-          if (settings.general_period) setPeriod(settings.general_period);
+          if (summary.period) setPeriod(summary.period);
+          setTotalRecv(summary.totalRecv || 0);
+          setTotalSent(summary.totalSent || 0);
+          setTotalKeep(summary.totalKeep || 0);
+        })
+        .catch(console.error)
+        .finally(() => {
+          if (!cancelled) setIsLoading(false);
+        });
+    };
 
-          let recv = 0;
-          billsData.forEach(b => {
-            (b.entries || []).forEach(e => {
-              recv += (e.amount || 0);
-            });
-          });
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        loadData();
+      }
+    };
 
-          let sent = 0;
-          let cutouts: any[] = [];
-          if (settings.cutouts_json) {
-            try { cutouts = JSON.parse(settings.cutouts_json) || []; } catch (e) {}
-          }
-          cutouts.forEach(c => {
-            sent += (c.amount || 0);
-          });
+    loadData();
+    window.addEventListener(DATA_CHANGED_EVENT, loadData);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadData();
+      }
+    }, 60000);
 
-          setTotalRecv(recv);
-          setTotalSent(sent);
-          setTotalKeep(Math.max(0, recv - sent));
-        }).catch(console.error).finally(() => setIsLoading(false));
-      };
-
-      loadData();
-      const interval = setInterval(loadData, 5000);
-      return () => clearInterval(interval);
-    });
-  }, []);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      window.removeEventListener(DATA_CHANGED_EVENT, loadData);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [isMemberRoute]);
 
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();

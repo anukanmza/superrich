@@ -10,6 +10,11 @@ export class BillsController {
     return this.billsService.findAll();
   }
 
+  @Get('topbar')
+  getTopbarSummary() {
+    return this.billsService.getTopbarSummary();
+  }
+
   @Post()
   create(@Body() data: any) {
     return this.billsService.create(data);

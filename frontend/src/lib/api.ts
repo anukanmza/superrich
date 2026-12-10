@@ -83,6 +83,28 @@ export interface BillInput {
   entries: EntryInput[];
 }
 
+export interface TopbarSummary {
+  period: string;
+  master_pin: string;
+  totalRecv: number;
+  totalSent: number;
+  totalKeep: number;
+}
+
+export const DATA_CHANGED_EVENT = 'lotto:data-changed';
+
+function notifyDataChanged() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event(DATA_CHANGED_EVENT));
+  }
+}
+
+export async function fetchTopbarSummary(): Promise<TopbarSummary> {
+  const res = await fetchWithRetry(`${API_BASE}/bills/topbar`, { cache: 'no-store' });
+  if (!res.ok) throw new Error('Failed to fetch topbar summary');
+  return res.json();
+}
+
 export async function fetchBills(): Promise<Bill[]> {
   const res = await fetchWithRetry(`${API_BASE}/bills`, { cache: 'no-store' });
   if (!res.ok) throw new Error('Failed to fetch bills');
@@ -96,7 +118,9 @@ export async function createBill(data: BillInput) {
     body: JSON.stringify(data),
   });
   if (!res.ok) throw new Error('Failed to create bill');
-  return res.json();
+  const json = await res.json();
+  notifyDataChanged();
+  return json;
 }
 
 export async function deleteBill(id: number) {
@@ -104,7 +128,9 @@ export async function deleteBill(id: number) {
     method: 'DELETE',
   });
   if (!res.ok) throw new Error('Failed to delete bill');
-  return res.json();
+  const json = await res.json();
+  notifyDataChanged();
+  return json;
 }
 
 export async function updateBill(id: number, data: { entries: EntryInput[] }) {
@@ -114,7 +140,9 @@ export async function updateBill(id: number, data: { entries: EntryInput[] }) {
     body: JSON.stringify(data),
   });
   if (!res.ok) throw new Error('Failed to update bill');
-  return res.json();
+  const json = await res.json();
+  notifyDataChanged();
+  return json;
 }
 
 export async function getSettings() {
@@ -137,7 +165,9 @@ export async function updateSettings(data: Record<string, any>) {
     } catch (e) {}
     throw new Error(errMsg);
   }
-  return res.json();
+  const json = await res.json();
+  notifyDataChanged();
+  return json;
 }
 
 export async function getArchives() {
@@ -159,7 +189,9 @@ export async function archiveCurrentPeriod(periodName: string, cutoutsJson: stri
     body: JSON.stringify({ periodName, cutoutsJson, resultsJson }),
   });
   if (!res.ok) throw new Error('Failed to archive period');
-  return res.json();
+  const json = await res.json();
+  notifyDataChanged();
+  return json;
 }
 
 export async function deleteCustomer(id: number) {

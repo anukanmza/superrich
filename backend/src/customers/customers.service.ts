@@ -1,14 +1,30 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { AppCacheService } from '../cache/app-cache.service.js';
+
+const CUSTOMERS_CACHE_KEY = 'customers:all';
+const CUSTOMERS_TTL_MS = 10 * 60 * 1000;
 
 @Injectable()
 export class CustomersService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private cache: AppCacheService,
+  ) {}
 
   async findAll() {
-    return this.prisma.customer.findMany({
-      include: { bills: true },
-    });
+    return this.cache.getOrSet(CUSTOMERS_CACHE_KEY, CUSTOMERS_TTL_MS, () =>
+      this.prisma.customer.findMany({
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          disc: true,
+          color: true,
+          tc: true,
+        },
+      }),
+    );
   }
 
   async findOne(id: number) {
@@ -19,21 +35,27 @@ export class CustomersService {
   }
 
   async create(data: any) {
-    return this.prisma.customer.create({
+    const created = await this.prisma.customer.create({
       data,
     });
+    this.cache.del(CUSTOMERS_CACHE_KEY);
+    return created;
   }
 
   async update(id: number, data: any) {
-    return this.prisma.customer.update({
+    const updated = await this.prisma.customer.update({
       where: { id },
       data,
     });
+    this.cache.del(CUSTOMERS_CACHE_KEY, 'bills:all');
+    return updated;
   }
 
   async remove(id: number) {
-    return this.prisma.customer.delete({
+    const removed = await this.prisma.customer.delete({
       where: { id },
     });
+    this.cache.del(CUSTOMERS_CACHE_KEY, 'bills:all');
+    return removed;
   }
 }

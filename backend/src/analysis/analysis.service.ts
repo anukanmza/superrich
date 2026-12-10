@@ -1,10 +1,19 @@
 import { Injectable, HttpException, HttpStatus } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { AppCacheService } from '../cache/app-cache.service.js';
 import { historicalData as defaultHistoricalData } from './historical.js';
+
+const ANALYSIS_HISTORY_KEY = 'analysis:history';
+const ANALYSIS_LATEST_KEY = 'analysis:latest';
+const ANALYSIS_STATS_KEY = 'analysis:stats';
+const ANALYSIS_TTL_MS = 10 * 60 * 1000;
 
 @Injectable()
 export class AnalysisService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private cache: AppCacheService,
+  ) {}
 
   async analyzeCurrentPeriod(apiKeyOverride?: string, modelOverride?: string) {
     const apiKey = apiKeyOverride || process.env.GEMINI_API_KEY;
@@ -13,10 +22,8 @@ export class AnalysisService {
     }
 
     try {
-      // Fetch historical data from DB
-      let historyRecords = await this.prisma.aiHistoricalData.findMany({
-        orderBy: { createdAt: 'desc' },
-      });
+      // Fetch historical data from DB (reuses cache if warm)
+      const historyRecords = await this.getHistory();
       
       let historyDataStr = "";
       if (historyRecords.length > 0) {
@@ -132,6 +139,7 @@ ${historyDataStr}
           analysisText: resultObj.analysisText,
         }
       });
+      this.cache.delPrefix('analysis:');
 
       return { 
         analysis: resultObj.analysisText,
@@ -170,9 +178,11 @@ ${historyDataStr}
   }
 
   async getHistory() {
-    return this.prisma.aiHistoricalData.findMany({
-      orderBy: { createdAt: 'desc' }
-    });
+    return this.cache.getOrSet(ANALYSIS_HISTORY_KEY, ANALYSIS_TTL_MS, () =>
+      this.prisma.aiHistoricalData.findMany({
+        orderBy: { createdAt: 'desc' },
+      }),
+    );
   }
 
   async addHistory(data: { period: string, top3: string, bot2: string, aiTop3?: string[], aiTop2?: string[], aiBot2?: string[] }) {
@@ -183,7 +193,10 @@ ${historyDataStr}
       throw new HttpException('กรุณากรอกงวดและผลรางวัลให้ครบถ้วน', HttpStatus.BAD_REQUEST);
     }
 
-    const existing = await this.prisma.aiHistoricalData.findUnique({ where: { period } });
+    const existing = await this.prisma.aiHistoricalData.findUnique({
+      where: { period },
+      select: { id: true },
+    });
     if (existing) {
       throw new HttpException(`งวด "${period}" มีอยู่ในระบบแล้ว`, HttpStatus.CONFLICT);
     }
@@ -202,7 +215,7 @@ ${historyDataStr}
     const isHitTop2 = data.aiTop2 ? data.aiTop2.includes(actualTop2) : false;
     const isHitBot2 = data.aiBot2 ? data.aiBot2.includes(data.bot2) : false;
 
-    return this.prisma.aiHistoricalData.create({
+    const created = await this.prisma.aiHistoricalData.create({
       data: {
         period: data.period,
         top3: data.top3,
@@ -215,6 +228,8 @@ ${historyDataStr}
         isHitBot2
       }
     });
+    this.cache.delPrefix('analysis:');
+    return created;
   }
 
   async fixDb() {
@@ -228,69 +243,80 @@ ${historyDataStr}
         isHitBot2: false,
       }
     });
+    this.cache.delPrefix('analysis:');
     return { message: "Fixed DB: all AI predictions cleared from history" };
   }
 
   async getLatestPrediction() {
-    const latest = await this.prisma.aiPrediction.findFirst({
-      orderBy: { createdAt: 'desc' }
+    return this.cache.getOrSet(ANALYSIS_LATEST_KEY, ANALYSIS_TTL_MS, async () => {
+      const latest = await this.prisma.aiPrediction.findFirst({
+        orderBy: { createdAt: 'desc' },
+      });
+
+      if (!latest) return null;
+
+      return {
+        analysis: latest.analysisText || "ผลการวิเคราะห์ล่าสุด (ดึงจากประวัติเดิม)",
+        predictedTop3: JSON.parse(latest.predictedTop3),
+        predictedTop2: JSON.parse(latest.predictedTop2),
+        predictedBot2: JSON.parse(latest.predictedBot2),
+        createdAt: latest.createdAt,
+      };
     });
-    
-    if (!latest) return null;
-    
-    return {
-      analysis: latest.analysisText || "ผลการวิเคราะห์ล่าสุด (ดึงจากประวัติเดิม)",
-      predictedTop3: JSON.parse(latest.predictedTop3),
-      predictedTop2: JSON.parse(latest.predictedTop2),
-      predictedBot2: JSON.parse(latest.predictedBot2),
-      createdAt: latest.createdAt
-    };
   }
 
   async getStats() {
-    const predictionsCount = await this.prisma.aiPrediction.count();
-    const historyCount = await this.prisma.aiHistoricalData.count();
+    return this.cache.getOrSet(ANALYSIS_STATS_KEY, ANALYSIS_TTL_MS, async () => {
+      const [predictionsCount, historyCount, evaluatedRecords] = await Promise.all([
+        this.prisma.aiPrediction.count(),
+        this.prisma.aiHistoricalData.count(),
+        // Calculate real accuracy from DB (select only boolean hit flags to minimize egress).
+        // NOTE: read-only — never auto-modify data here.
+        this.prisma.aiHistoricalData.findMany({
+          where: {
+            OR: [
+              { aiPredictedTop3: { not: null } },
+              { aiPredictedTop2: { not: null } },
+              { aiPredictedBot2: { not: null } },
+            ],
+          },
+          select: {
+            isHitTop3: true,
+            isHitTop2: true,
+            isHitBot2: true,
+          },
+        }),
+      ]);
 
-    // Calculate real accuracy from DB (records where any AI prediction was recorded).
-    // NOTE: read-only — never auto-modify data here.
-    const evaluatedRecords = await this.prisma.aiHistoricalData.findMany({
-      where: {
-        OR: [
-          { aiPredictedTop3: { not: null } },
-          { aiPredictedTop2: { not: null } },
-          { aiPredictedBot2: { not: null } },
-        ],
-      },
+      let accuracyTop3 = "0%";
+      let accuracyTop2 = "0%";
+      let accuracyBot2 = "0%";
+      let top3Hits = 0;
+      let top2Hits = 0;
+      let bot2Hits = 0;
+
+      if (evaluatedRecords.length > 0) {
+        top3Hits = evaluatedRecords.filter(r => r.isHitTop3).length;
+        top2Hits = evaluatedRecords.filter(r => r.isHitTop2).length;
+        bot2Hits = evaluatedRecords.filter(r => r.isHitBot2).length;
+
+        accuracyTop3 = Math.round((top3Hits / evaluatedRecords.length) * 100) + "%";
+        accuracyTop2 = Math.round((top2Hits / evaluatedRecords.length) * 100) + "%";
+        accuracyBot2 = Math.round((bot2Hits / evaluatedRecords.length) * 100) + "%";
+      }
+
+      return {
+        totalPredictions: predictionsCount,
+        totalHistorical: historyCount,
+        accuracyTop3,
+        accuracyTop2,
+        accuracyBot2,
+        top3Hits,
+        top2Hits,
+        bot2Hits,
+        evaluatedCount: evaluatedRecords.length,
+        lastChecked: new Date().toISOString(),
+      };
     });
-
-    let accuracyTop3 = "0%";
-    let accuracyTop2 = "0%";
-    let accuracyBot2 = "0%";
-    let top3Hits = 0;
-    let top2Hits = 0;
-    let bot2Hits = 0;
-
-    if (evaluatedRecords.length > 0) {
-      top3Hits = evaluatedRecords.filter(r => r.isHitTop3).length;
-      top2Hits = evaluatedRecords.filter(r => r.isHitTop2).length;
-      bot2Hits = evaluatedRecords.filter(r => r.isHitBot2).length;
-      
-      accuracyTop3 = Math.round((top3Hits / evaluatedRecords.length) * 100) + "%";
-      accuracyTop2 = Math.round((top2Hits / evaluatedRecords.length) * 100) + "%";
-      accuracyBot2 = Math.round((bot2Hits / evaluatedRecords.length) * 100) + "%";
-    }
-
-    return {
-      totalPredictions: predictionsCount,
-      totalHistorical: historyCount,
-      accuracyTop3,
-      accuracyTop2,
-      accuracyBot2,
-      top3Hits,
-      top2Hits,
-      bot2Hits,
-      evaluatedCount: evaluatedRecords.length,
-      lastChecked: new Date().toISOString()
-    };
   }
 }

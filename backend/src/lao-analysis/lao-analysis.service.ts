@@ -1,5 +1,11 @@
 import { Injectable, HttpException, HttpStatus } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { AppCacheService } from '../cache/app-cache.service.js';
+
+const LAO_HISTORY_KEY = 'lao:history:asc';
+const LAO_LATEST_KEY = 'lao:latest';
+const LAO_STATS_KEY = 'lao:stats';
+const LAO_TTL_MS = 10 * 60 * 1000;
 
 type PredType = 'd4' | 'top3' | 'tod3' | 'top2' | 'bot2';
 type PredItem = { num: string; strategy: string; reason?: string };
@@ -31,7 +37,10 @@ const DEFAULT_MODELS = ['gemini-2.5-flash', 'gemini-3.5-flash'];
 
 @Injectable()
 export class LaoAnalysisService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private cache: AppCacheService,
+  ) {}
 
   // ---------- helpers ----------
   private splitResult(result4: string) {
@@ -130,11 +139,13 @@ export class LaoAnalysisService {
   }
 
   private async getHistoryAsc() {
-    const rows = await this.prisma.laoHistoricalData.findMany();
-    return rows.sort((a, b) => {
-      const ta = a.drawDate ? a.drawDate.getTime() : a.createdAt.getTime();
-      const tb = b.drawDate ? b.drawDate.getTime() : b.createdAt.getTime();
-      return ta - tb || a.id - b.id;
+    return this.cache.getOrSet(LAO_HISTORY_KEY, LAO_TTL_MS, async () => {
+      const rows = await this.prisma.laoHistoricalData.findMany();
+      return rows.sort((a, b) => {
+        const ta = a.drawDate ? a.drawDate.getTime() : a.createdAt.getTime();
+        const tb = b.drawDate ? b.drawDate.getTime() : b.createdAt.getTime();
+        return ta - tb || a.id - b.id;
+      });
     });
   }
 
@@ -403,6 +414,7 @@ ${hitExamples.length ? hitExamples.join('\n') : '- ยังไม่มี'}
           model: modelUsed,
         },
       });
+      this.cache.delPrefix('lao:');
 
       return this.formatPrediction(saved);
     } catch (err: any) {
@@ -478,15 +490,20 @@ ${hitExamples.length ? hitExamples.join('\n') : '- ยังไม่มี'}
 
   // ---------- endpoints ----------
   async getLatestPrediction() {
-    const latest = await this.prisma.laoPrediction.findFirst({ orderBy: { createdAt: 'desc' } });
-    if (!latest) return null;
-    const checked = await this.prisma.laoHistoricalData.findFirst({ where: { predictionId: latest.id } });
-    return { ...this.formatPrediction(latest), checkedPeriod: checked ? checked.period : null };
+    return this.cache.getOrSet(LAO_LATEST_KEY, LAO_TTL_MS, async () => {
+      const latest = await this.prisma.laoPrediction.findFirst({ orderBy: { createdAt: 'desc' } });
+      if (!latest) return null;
+      const checked = await this.prisma.laoHistoricalData.findFirst({
+        where: { predictionId: latest.id },
+        select: { period: true },
+      });
+      return { ...this.formatPrediction(latest), checkedPeriod: checked ? checked.period : null };
+    });
   }
 
   async getHistory() {
     const rows = await this.getHistoryAsc();
-    return rows.reverse();
+    return [...rows].reverse();
   }
 
   private validateResult(period: string, result4: string) {
@@ -499,7 +516,10 @@ ${hitExamples.length ? hitExamples.join('\n') : '- ยังไม่มี'}
 
   async addHistory(body: { period: string; result4: string; checkLatest?: boolean }) {
     const { period, result4 } = this.validateResult(body.period, body.result4);
-    const existing = await this.prisma.laoHistoricalData.findUnique({ where: { period } });
+    const existing = await this.prisma.laoHistoricalData.findUnique({
+      where: { period },
+      select: { id: true },
+    });
     if (existing) throw new HttpException(`งวด "${period}" มีอยู่ในระบบแล้ว`, HttpStatus.CONFLICT);
 
     const split = this.splitResult(result4);
@@ -508,7 +528,10 @@ ${hitExamples.length ? hitExamples.join('\n') : '- ยังไม่มี'}
     if (body.checkLatest) {
       const latest = await this.prisma.laoPrediction.findFirst({ orderBy: { createdAt: 'desc' } });
       if (latest) {
-        const alreadyChecked = await this.prisma.laoHistoricalData.findFirst({ where: { predictionId: latest.id } });
+        const alreadyChecked = await this.prisma.laoHistoricalData.findFirst({
+          where: { predictionId: latest.id },
+          select: { period: true },
+        });
         if (alreadyChecked) {
           throw new HttpException(`ผลทายล่าสุดถูกตรวจกับงวด "${alreadyChecked.period}" ไปแล้ว กรุณากดวิเคราะห์ใหม่ก่อน หรือเอาเครื่องหมายตรวจผลออก`, HttpStatus.CONFLICT);
         }
@@ -547,7 +570,9 @@ ${hitExamples.length ? hitExamples.join('\n') : '- ยังไม่มี'}
       }
     }
 
-    return this.prisma.laoHistoricalData.create({ data });
+    const created = await this.prisma.laoHistoricalData.create({ data });
+    this.cache.delPrefix('lao:');
+    return created;
   }
 
   async importHistory(text: string) {
@@ -569,48 +594,60 @@ ${hitExamples.length ? hitExamples.join('\n') : '- ยังไม่มี'}
       toCreate.push({ period, drawDate: this.parseDrawDate(period), result4, ...this.splitResult(result4) });
     }
 
-    if (toCreate.length) await this.prisma.laoHistoricalData.createMany({ data: toCreate, skipDuplicates: true });
+    if (toCreate.length) {
+      await this.prisma.laoHistoricalData.createMany({ data: toCreate, skipDuplicates: true });
+      this.cache.delPrefix('lao:');
+    }
     return { added: toCreate.length, skipped };
   }
 
   async deleteHistory(id: number) {
-    const row = await this.prisma.laoHistoricalData.findUnique({ where: { id } });
+    const row = await this.prisma.laoHistoricalData.findUnique({
+      where: { id },
+      select: { id: true },
+    });
     if (!row) throw new HttpException('ไม่พบข้อมูลงวดนี้', HttpStatus.NOT_FOUND);
-    await this.prisma.laoHistoricalData.delete({ where: { id } });
+    await this.prisma.laoHistoricalData.delete({
+      where: { id },
+      select: { id: true },
+    });
+    this.cache.delPrefix('lao:');
     return { ok: true };
   }
 
   async getStats() {
-    const [totalPredictions, rows] = await Promise.all([this.prisma.laoPrediction.count(), this.getHistoryAsc()]);
-    const evaluated = rows.filter(r => r.predictionId !== null);
+    return this.cache.getOrSet(LAO_STATS_KEY, LAO_TTL_MS, async () => {
+      const [totalPredictions, rows] = await Promise.all([this.prisma.laoPrediction.count(), this.getHistoryAsc()]);
+      const evaluated = rows.filter(r => r.predictionId !== null);
 
-    const perType = PRED_TYPES.map(t => {
-      const field = { d4: 'aiPredicted4', top3: 'aiPredictedTop3', tod3: 'aiPredictedTod3', top2: 'aiPredictedTop2', bot2: 'aiPredictedBot2' }[t];
-      const hitField = { d4: 'isHit4', top3: 'isHitTop3', tod3: 'isHitTod3', top2: 'isHitTop2', bot2: 'isHitBot2' }[t];
-      let hits = 0;
-      let expected = 0;
-      evaluated.forEach((r: any) => {
-        if (r[hitField]) hits++;
-        expected += this.listChance(t, this.parseItems(r[field]));
+      const perType = PRED_TYPES.map(t => {
+        const field = { d4: 'aiPredicted4', top3: 'aiPredictedTop3', tod3: 'aiPredictedTod3', top2: 'aiPredictedTop2', bot2: 'aiPredictedBot2' }[t];
+        const hitField = { d4: 'isHit4', top3: 'isHitTop3', tod3: 'isHitTod3', top2: 'isHitTop2', bot2: 'isHitBot2' }[t];
+        let hits = 0;
+        let expected = 0;
+        evaluated.forEach((r: any) => {
+          if (r[hitField]) hits++;
+          expected += this.listChance(t, this.parseItems(r[field]));
+        });
+        const n = evaluated.length;
+        return {
+          type: t,
+          label: TYPE_LABEL[t],
+          hits,
+          evaluated: n,
+          accuracyPct: n ? Math.round((hits / n) * 1000) / 10 : 0,
+          randomPct: n ? Math.round((expected / n) * 10000) / 100 : 0,
+        };
       });
-      const n = evaluated.length;
+
       return {
-        type: t,
-        label: TYPE_LABEL[t],
-        hits,
-        evaluated: n,
-        accuracyPct: n ? Math.round((hits / n) * 1000) / 10 : 0,
-        randomPct: n ? Math.round((expected / n) * 10000) / 100 : 0,
+        totalPredictions,
+        totalHistorical: rows.length,
+        evaluatedCount: evaluated.length,
+        perType,
+        scoreboard: this.computeScoreboard(evaluated),
+        strategies: STRATEGIES,
       };
     });
-
-    return {
-      totalPredictions,
-      totalHistorical: rows.length,
-      evaluatedCount: evaluated.length,
-      perType,
-      scoreboard: this.computeScoreboard(evaluated),
-      strategies: STRATEGIES,
-    };
   }
 }
